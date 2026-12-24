@@ -12,7 +12,7 @@ A small desktop image viewer built with Rust, [egui](https://github.com/emilk/eg
 
 ## Windows download
 
-A prebuilt 64-bit Windows executable is included: [photoviewer.exe](photoviewer.exe) (4.24 MiB). Download it from this repository and open an image with it, or launch it and drop an image into the window.
+A prebuilt 64-bit Windows executable is included: [Download photoviewer.exe](https://github.com/m11idrees/photoviewer/releases/download/v0.1.0/photoviewer.exe) (4.24 MiB). Download it from this repository and open an image with it, or launch it and drop an image into the window.
 
 ## Build and run
 
