@@ -8,6 +8,7 @@ edition = "2021"
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+rfd = "0.15"
 
 [profile.release]
 opt-level = 3

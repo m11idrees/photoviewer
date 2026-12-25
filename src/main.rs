@@ -1,204 +1,525 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use eframe::egui::{self, Color32, Key, Rect, Vec2};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Duration;
 
 const MAX_SIDE: u32 = 2048;
+const THUMB_SIDE: u32 = 192;
 const EXTS: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
 struct Loaded {
     path: PathBuf,
     img: Result<egui::ColorImage, String>,
 }
-
+enum ScanMsg {
+    Batch(Vec<PathBuf>),
+    Finished,
+}
 struct App {
     ctx: egui::Context,
-    files: Vec<PathBuf>,
-    index: usize,
+    images: Vec<PathBuf>,
+    image_set: HashSet<PathBuf>,
+    folder_counts: BTreeMap<PathBuf, usize>,
+    selected_folder: Option<PathBuf>,
+    folder_filter: String,
+    scan_rx: Receiver<ScanMsg>,
+    scan_tx: Sender<ScanMsg>,
+    scan_running: bool,
+    scan_count: usize,
+    thumb_rx: Receiver<Loaded>,
+    thumb_tx: Sender<Loaded>,
+    thumbs: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_loading: HashSet<PathBuf>,
+    mode_viewer: bool,
+    current: Option<PathBuf>,
+    viewer_files: Vec<PathBuf>,
+    viewer_index: usize,
     texture: Option<egui::TextureHandle>,
     zoom: f32,
     offset: Vec2,
     fullscreen: bool,
     error: Option<String>,
-    tx: Sender<Loaded>,
-    rx: Receiver<Loaded>,
 }
 
-fn load(path: &PathBuf) -> Result<egui::ColorImage, String> {
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| EXTS.iter().any(|e| s.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
+fn load(path: &Path, max_side: u32) -> Result<egui::ColorImage, String> {
     let mut img = image::open(path).map_err(|e| e.to_string())?;
-    if img.width().max(img.height()) > MAX_SIDE {
-        img = img.thumbnail(MAX_SIDE, MAX_SIDE);
+    if img.width().max(img.height()) > max_side {
+        img = img.thumbnail(max_side, max_side);
     }
     let rgba = img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+
+fn scan_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        (b'A'..=b'Z')
+            .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![PathBuf::from("/")]
+    }
+}
+
+fn scan_worker(tx: Sender<ScanMsg>, extra: Vec<PathBuf>) {
+    let mut stack = scan_roots();
+    stack.extend(extra);
+    let mut batch = Vec::with_capacity(128);
+    while let Some(dir) = stack.pop() {
+        #[cfg(target_os = "linux")]
+        if dir == Path::new("/proc")
+            || dir == Path::new("/sys")
+            || dir == Path::new("/dev")
+            || dir == Path::new("/run")
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() && is_image(&path) {
+                batch.push(path);
+                if batch.len() >= 128 {
+                    if tx.send(ScanMsg::Batch(std::mem::take(&mut batch))).is_err() {
+                        return;
+                    }
+                    batch = Vec::with_capacity(128);
+                }
+            }
+        }
+    }
+    if !batch.is_empty() {
+        let _ = tx.send(ScanMsg::Batch(batch));
+    }
+    let _ = tx.send(ScanMsg::Finished);
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext, arg: Option<PathBuf>) -> Self {
-        let (tx, rx) = channel();
-        let mut app = App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (scan_tx, scan_rx) = channel();
+        let (thumb_tx, thumb_rx) = channel();
+        let mut app = Self {
             ctx: cc.egui_ctx.clone(),
-            files: vec![],
-            index: 0,
+            images: Vec::new(),
+            image_set: HashSet::new(),
+            folder_counts: BTreeMap::new(),
+            selected_folder: None,
+            folder_filter: String::new(),
+            scan_rx,
+            scan_tx,
+            scan_running: false,
+            scan_count: 0,
+            thumb_rx,
+            thumb_tx,
+            thumbs: HashMap::new(),
+            thumb_loading: HashSet::new(),
+            mode_viewer: false,
+            current: None,
+            viewer_files: Vec::new(),
+            viewer_index: 0,
             texture: None,
             zoom: 1.0,
             offset: Vec2::ZERO,
             fullscreen: false,
             error: None,
-            tx,
-            rx,
         };
-        if let Some(p) = arg {
-            app.open_path(p);
-        }
+        app.start_scan(Vec::new());
         app
     }
 
-    fn open_path(&mut self, path: PathBuf) {
-        let dir = match path.parent() {
-            Some(d) => d.to_path_buf(),
-            None => return,
-        };
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.extension()
-                            .and_then(|x| x.to_str())
-                            .map(|x| EXTS.contains(&x.to_lowercase().as_str()))
-                            .unwrap_or(false)
-                    })
-                    .collect()
+    fn start_scan(&mut self, extra: Vec<PathBuf>) {
+        if self.scan_running {
+            return;
+        }
+        self.scan_running = true;
+        self.scan_count = 0;
+        let tx = self.scan_tx.clone();
+        std::thread::spawn(move || scan_worker(tx, extra));
+    }
+
+    fn add_images(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !self.image_set.insert(path.clone()) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                *self.folder_counts.entry(parent.to_path_buf()).or_default() += 1;
+            }
+            self.images.push(path);
+        }
+        self.scan_count = self.images.len();
+    }
+
+    fn visible_images(&self) -> Vec<PathBuf> {
+        self.images
+            .iter()
+            .filter(|p| {
+                let folder_ok = self
+                    .selected_folder
+                    .as_ref()
+                    .map(|f| p.parent() == Some(f.as_path()))
+                    .unwrap_or(true);
+                folder_ok
+                    && (self.folder_filter.is_empty()
+                        || p.to_string_lossy()
+                            .to_lowercase()
+                            .contains(&self.folder_filter.to_lowercase()))
             })
-            .unwrap_or_default();
-        files.sort_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
-        self.index = files.iter().position(|p| *p == path).unwrap_or(0);
-        self.files = files;
+            .cloned()
+            .collect()
+    }
+
+    fn open_image(&mut self, path: PathBuf) {
+        let parent = path.parent().map(Path::to_path_buf);
+        self.viewer_files = self
+            .images
+            .iter()
+            .filter(|p| p.parent() == parent.as_deref())
+            .cloned()
+            .collect();
+        if self.viewer_files.is_empty() {
+            self.viewer_files.push(path.clone());
+        }
+        self.viewer_index = self
+            .viewer_files
+            .iter()
+            .position(|p| p == &path)
+            .unwrap_or(0);
+        self.current = Some(path.clone());
+        self.mode_viewer = true;
+        self.texture = None;
+        self.error = None;
+        self.zoom = 1.0;
+        self.offset = Vec2::ZERO;
         self.load_current();
     }
 
     fn load_current(&mut self) {
-        let Some(path) = self.files.get(self.index).cloned() else { return };
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "{} ({}/{})", name, self.index + 1, self.files.len()
-        )));
-        let tx = self.tx.clone();
+        let Some(path) = self.viewer_files.get(self.viewer_index).cloned() else {
+            return;
+        };
+        self.current = Some(path.clone());
+        let tx = self.thumb_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let img = load(&path);
+            let img = load(&path, MAX_SIDE);
             let _ = tx.send(Loaded { path, img });
             ctx.request_repaint();
         });
     }
 
     fn step(&mut self, delta: isize) {
-        if self.files.is_empty() { return; }
-        let n = self.files.len() as isize;
-        self.index = ((self.index as isize + delta).rem_euclid(n)) as usize;
+        if self.viewer_files.is_empty() {
+            return;
+        }
+        self.viewer_index = (self.viewer_index as isize + delta)
+            .rem_euclid(self.viewer_files.len() as isize) as usize;
+        self.texture = None;
         self.load_current();
+    }
+
+    fn choose_images(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Images", &EXTS)
+            .pick_files()
+        {
+            self.add_images(paths.clone());
+            if let Some(path) = paths.into_iter().next() {
+                self.open_image(path);
+            }
+        }
+    }
+
+    fn choose_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            self.selected_folder = Some(path.clone());
+            self.start_scan(vec![path]);
+        }
+    }
+
+    fn request_thumb(&mut self, path: &PathBuf) {
+        if self.thumbs.contains_key(path) || !self.thumb_loading.insert(path.clone()) {
+            return;
+        }
+        let path = path.clone();
+        let tx = self.thumb_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let img = load(&path, THUMB_SIDE);
+            let _ = tx.send(Loaded { path, img });
+            ctx.request_repaint();
+        });
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Receive finished loads (ignore stale ones)
-        while let Ok(l) = self.rx.try_recv() {
-            if self.files.get(self.index) == Some(&l.path) {
-                match l.img {
-                    Ok(img) => {
-                        self.texture = Some(ctx.load_texture("photo", img, egui::TextureOptions::LINEAR));
-                        self.error = None;
-                    }
-                    Err(e) => {
-                        self.texture = None;
-                        self.error = Some(e);
-                    }
+        while let Ok(msg) = self.scan_rx.try_recv() {
+            match msg {
+                ScanMsg::Batch(paths) => self.add_images(paths),
+                ScanMsg::Finished => {
+                    self.images
+                        .sort_by_key(|p| p.to_string_lossy().to_lowercase());
+                    self.scan_running = false;
                 }
-                self.zoom = 1.0;
-                self.offset = Vec2::ZERO;
+            }
+        }
+        while let Ok(loaded) = self.thumb_rx.try_recv() {
+            self.thumb_loading.remove(&loaded.path);
+            if let Ok(img) = loaded.img {
+                if self.current.as_ref() == Some(&loaded.path) {
+                    self.texture =
+                        Some(ctx.load_texture("viewer", img.clone(), egui::TextureOptions::LINEAR));
+                }
+                self.thumbs.insert(
+                    loaded.path,
+                    ctx.load_texture("thumbnail", img, egui::TextureOptions::LINEAR),
+                );
+            } else if self.current.as_ref() == Some(&loaded.path) {
+                self.error = Some("Could not decode this image".into());
             }
         }
 
-        // Drag-and-drop a file onto the window
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
-        if let Some(p) = dropped {
-            self.open_path(p);
-        }
-
-        // Keys
-        let (next, prev, reset, full, quit) = ctx.input(|i| {
+        let (next, prev, reset, full, back, open) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Space),
                 i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Backspace),
                 i.key_pressed(Key::Num0),
-                i.key_pressed(Key::F11) || i.key_pressed(Key::F),
+                i.key_pressed(Key::F11),
                 i.key_pressed(Key::Escape),
+                i.key_pressed(Key::O) && i.modifiers.command,
             )
         });
-        if next { self.step(1); }
-        if prev { self.step(-1); }
-        if reset { self.zoom = 1.0; self.offset = Vec2::ZERO; }
-        if full {
-            self.fullscreen = !self.fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        if open {
+            self.choose_images();
         }
-        if quit { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::BLACK))
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                let resp = ui.interact(rect, ui.id().with("view"), egui::Sense::click_and_drag());
-
-                let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.1, 20.0);
-                }
-                if resp.dragged() { self.offset += resp.drag_delta(); }
-                if resp.double_clicked() { self.zoom = 1.0; self.offset = Vec2::ZERO; }
-
-                if let Some(tex) = &self.texture {
-                    let t = tex.size_vec2();
-                    let fit = (rect.width() / t.x).min(rect.height() / t.y);
-                    let size = t * fit * self.zoom;
-                    let img_rect = Rect::from_center_size(rect.center() + self.offset, size);
-                    ui.painter().image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
+        if self.mode_viewer {
+            if next {
+                self.step(1);
+            }
+            if prev {
+                self.step(-1);
+            }
+            if reset {
+                self.zoom = 1.0;
+                self.offset = Vec2::ZERO;
+            }
+            if full {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            if back {
+                self.mode_viewer = false;
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            egui::TopBottomPanel::top("viewer_toolbar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("← Gallery").clicked() {
+                        self.mode_viewer = false;
+                    }
+                    if ui.button("Open images…").clicked() {
+                        self.choose_images();
+                    }
+                    ui.label(
+                        self.current
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default(),
                     );
-                } else {
-                    let msg = self.error.clone().unwrap_or_else(|| {
-                        "Drop an image here, or right-click a photo → Open with".into()
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!(
+                            "{}/{}",
+                            self.viewer_index + 1,
+                            self.viewer_files.len()
+                        ));
                     });
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        msg,
-                        egui::FontId::proportional(18.0),
-                        Color32::GRAY,
-                    );
+                })
+            });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(Color32::BLACK))
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let response =
+                        ui.interact(rect, ui.id().with("viewer"), egui::Sense::click_and_drag());
+                    let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll != 0.0 {
+                        self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.1, 20.0);
+                    }
+                    if response.dragged() {
+                        self.offset += response.drag_delta();
+                    }
+                    if response.double_clicked() {
+                        self.zoom = 1.0;
+                        self.offset = Vec2::ZERO;
+                    }
+                    if let Some(tex) = &self.texture {
+                        let size = tex.size_vec2();
+                        let fit = (rect.width() / size.x).min(rect.height() / size.y);
+                        let image_rect = Rect::from_center_size(
+                            rect.center() + self.offset,
+                            size * fit * self.zoom,
+                        );
+                        ui.painter().image(
+                            tex.id(),
+                            image_rect,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                self.error
+                                    .clone()
+                                    .unwrap_or_else(|| "Loading image…".into()),
+                            )
+                        });
+                    }
+                });
+            return;
+        }
+
+        egui::TopBottomPanel::top("gallery_toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Photo Gallery");
+                ui.separator();
+                if ui.button("Add folder…").clicked() {
+                    self.choose_folder();
+                }
+                if ui.button("Add images…").clicked() {
+                    self.choose_images();
+                }
+                if ui.button("Rescan computer").clicked() {
+                    self.start_scan(Vec::new());
+                }
+                ui.separator();
+                if self.scan_running {
+                    ui.spinner();
+                    ui.label(format!("Scanning… {} images found", self.scan_count));
+                } else {
+                    ui.label(format!(
+                        "{} images in {} folders",
+                        self.images.len(),
+                        self.folder_counts.len()
+                    ));
+                }
+            })
+        });
+        egui::SidePanel::left("folders")
+            .default_width(270.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.heading("Folders");
+                ui.text_edit_singleline(&mut self.folder_filter);
+                ui.small("Filter folders and image paths");
+                ui.separator();
+                let all_selected = self.selected_folder.is_none();
+                if ui
+                    .selectable_label(all_selected, format!("All images ({})", self.images.len()))
+                    .clicked()
+                {
+                    self.selected_folder = None;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let folders: Vec<_> = self
+                        .folder_counts
+                        .iter()
+                        .filter(|(folder, _)| {
+                            self.folder_filter.is_empty()
+                                || folder
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains(&self.folder_filter.to_lowercase())
+                        })
+                        .map(|(p, n)| (p.clone(), *n))
+                        .collect();
+                    for (folder, count) in folders {
+                        let selected = self.selected_folder.as_ref() == Some(&folder);
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!("{}  ({})", folder.display(), count),
+                            )
+                            .clicked()
+                        {
+                            self.selected_folder = Some(folder);
+                        }
+                    }
+                });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let paths = self.visible_images();
+            if paths.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.heading(if self.scan_running { "Searching for images…" } else { "No images found" });
+                    ui.label("Choose Add folder to scan another location, or wait for the computer scan to finish.");
+                });
+                return;
+            }
+            let tile_w = 156.0;
+            let cols = ((ui.available_width() / tile_w).floor() as usize).max(1);
+            let rows = (paths.len() + cols - 1) / cols;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 164.0, rows, |ui, row_range| {
+                for row in row_range {
+                    ui.horizontal(|ui| {
+                        for col in 0..cols {
+                            let index = row * cols + col;
+                            if let Some(path) = paths.get(index) {
+                                self.request_thumb(path);
+                                ui.vertical(|ui| {
+                                    let shown = if let Some(tex) = self.thumbs.get(path) {
+                                        ui.add(egui::Image::new((tex.id(), egui::vec2(140.0, 118.0))).sense(egui::Sense::click()))
+                                    } else { ui.add_sized([140.0, 118.0], egui::Spinner::new()) };
+                                    if shown.double_clicked() { self.open_image(path.clone()); }
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                    if ui.add_sized([140.0, 28.0], egui::Button::new(name).truncate()).clicked() { self.open_image(path.clone()); }
+                                });
+                            } else { ui.add_space(tile_w); }
+                        }
+                    });
                 }
             });
+        });
+        if self.scan_running {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
     }
 }
 
 fn main() -> eframe::Result<()> {
-    let arg = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 640.0])
-            .with_title("Photo Viewer"),
+            .with_inner_size([1180.0, 760.0])
+            .with_title("Photo Gallery"),
         ..Default::default()
     };
     eframe::run_native(
-        "Photo Viewer",
+        "Photo Gallery",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, arg)))),
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
 }
