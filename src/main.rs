@@ -3,7 +3,9 @@
 use eframe::egui::{self, Color32, Key, Rect, Vec2};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_SIDE: u32 = 2048;
@@ -26,9 +28,14 @@ struct App {
     selected_folder: Option<PathBuf>,
     folder_filter: String,
     scan_rx: Receiver<ScanMsg>,
-    scan_tx: Sender<ScanMsg>,
     scan_running: bool,
     scan_count: usize,
+    scan_roots: Vec<PathBuf>,
+    scan_computer: bool,
+    include_subfolders: bool,
+    scan_cancel: Arc<AtomicBool>,
+    delete_target: Option<PathBuf>,
+    delete_error: Option<String>,
     thumb_rx: Receiver<Loaded>,
     thumb_tx: Sender<Loaded>,
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
@@ -77,11 +84,26 @@ fn scan_roots() -> Vec<PathBuf> {
     }
 }
 
-fn scan_worker(tx: Sender<ScanMsg>, extra: Vec<PathBuf>) {
-    let mut stack = scan_roots();
-    stack.extend(extra);
+fn default_scan_root() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let pictures = home.join("Pictures");
+    if pictures.is_dir() {
+        pictures
+    } else {
+        home
+    }
+}
+
+fn scan_worker(tx: Sender<ScanMsg>, roots: Vec<PathBuf>, recursive: bool, cancel: Arc<AtomicBool>) {
+    let mut stack = roots;
     let mut batch = Vec::with_capacity(128);
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         #[cfg(target_os = "linux")]
         if dir == Path::new("/proc")
             || dir == Path::new("/sys")
@@ -94,11 +116,14 @@ fn scan_worker(tx: Sender<ScanMsg>, extra: Vec<PathBuf>) {
             continue;
         };
         for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            if kind.is_dir() {
+            if kind.is_dir() && recursive {
                 stack.push(path);
             } else if kind.is_file() && is_image(&path) {
                 batch.push(path);
@@ -111,15 +136,15 @@ fn scan_worker(tx: Sender<ScanMsg>, extra: Vec<PathBuf>) {
             }
         }
     }
-    if !batch.is_empty() {
-        let _ = tx.send(ScanMsg::Batch(batch));
+    if !batch.is_empty() && tx.send(ScanMsg::Batch(batch)).is_err() {
+        return;
     }
     let _ = tx.send(ScanMsg::Finished);
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (scan_tx, scan_rx) = channel();
+        let (_scan_tx, scan_rx) = channel();
         let (thumb_tx, thumb_rx) = channel();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
@@ -129,9 +154,14 @@ impl App {
             selected_folder: None,
             folder_filter: String::new(),
             scan_rx,
-            scan_tx,
             scan_running: false,
             scan_count: 0,
+            scan_roots: Vec::new(),
+            scan_computer: false,
+            include_subfolders: true,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            delete_target: None,
+            delete_error: None,
             thumb_rx,
             thumb_tx,
             thumbs: HashMap::new(),
@@ -146,18 +176,30 @@ impl App {
             fullscreen: false,
             error: None,
         };
-        app.start_scan(Vec::new());
+        app.start_scan(vec![default_scan_root()], false, true);
         app
     }
 
-    fn start_scan(&mut self, extra: Vec<PathBuf>) {
-        if self.scan_running {
-            return;
-        }
+    fn start_scan(&mut self, roots: Vec<PathBuf>, whole_computer: bool, recursive: bool) {
+        self.scan_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = cancel.clone();
+        let (tx, rx) = channel();
+        self.scan_rx = rx;
+        self.scan_roots = roots.clone();
+        self.scan_computer = whole_computer;
         self.scan_running = true;
         self.scan_count = 0;
-        let tx = self.scan_tx.clone();
-        std::thread::spawn(move || scan_worker(tx, extra));
+        self.images.clear();
+        self.image_set.clear();
+        self.folder_counts.clear();
+        self.thumbs.clear();
+        self.thumb_loading.clear();
+        self.selected_folder = None;
+        self.mode_viewer = false;
+        self.current = None;
+        self.texture = None;
+        std::thread::spawn(move || scan_worker(tx, roots, recursive, cancel));
     }
 
     fn add_images(&mut self, paths: Vec<PathBuf>) {
@@ -256,7 +298,101 @@ impl App {
     fn choose_folder(&mut self) {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
             self.selected_folder = Some(path.clone());
-            self.start_scan(vec![path]);
+            let recursive = self.include_subfolders;
+            self.start_scan(vec![path], false, recursive);
+        }
+    }
+
+    fn scan_whole_computer(&mut self) {
+        self.start_scan(scan_roots(), true, true);
+    }
+
+    fn rescan_current_scope(&mut self) {
+        let roots = if self.scan_computer {
+            scan_roots()
+        } else {
+            self.scan_roots.clone()
+        };
+        let recursive = self.scan_computer || self.include_subfolders;
+        self.start_scan(roots, self.scan_computer, recursive);
+    }
+
+    fn request_delete(&mut self, path: PathBuf) {
+        self.delete_error = None;
+        self.delete_target = Some(path);
+    }
+
+    fn remove_trashed_image(&mut self, path: &Path) {
+        self.images.retain(|p| p != path);
+        self.image_set.remove(path);
+        if let Some(parent) = path.parent() {
+            if let Some(count) = self.folder_counts.get_mut(parent) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.folder_counts.remove(parent);
+                }
+            }
+        }
+        self.thumbs.remove(path);
+        self.thumb_loading.remove(path);
+        if self.mode_viewer {
+            self.viewer_files.retain(|p| p != path);
+            if self.viewer_files.is_empty() {
+                self.mode_viewer = false;
+                self.current = None;
+                self.texture = None;
+            } else {
+                self.viewer_index = self.viewer_index.min(self.viewer_files.len() - 1);
+                self.texture = None;
+                self.load_current();
+            }
+        }
+    }
+
+    fn show_delete_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.delete_target.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Move photo to Trash?")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                ui.label("You can restore it later from your system Trash or Recycle Bin.");
+                if let Some(error) = &self.delete_error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Move to Trash").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if cancel {
+            open = false;
+        }
+        if confirm {
+            let args = vec![path.to_string_lossy().into_owned()];
+            let status = rtrash::put::run("Photo Gallery", &args);
+            if status == 0 {
+                self.delete_target = None;
+                self.delete_error = None;
+                self.remove_trashed_image(&path);
+            } else {
+                self.delete_error = Some(format!(
+                    "Could not move this photo to Trash (error {status})."
+                ));
+            }
+        } else if !open {
+            self.delete_target = None;
+            self.delete_error = None;
         }
     }
 
@@ -344,6 +480,11 @@ impl eframe::App for App {
                     if ui.button("Open images…").clicked() {
                         self.choose_images();
                     }
+                    if ui.button("Move to Trash…").clicked() {
+                        if let Some(path) = self.current.clone() {
+                            self.request_delete(path);
+                        }
+                    }
                     ui.label(
                         self.current
                             .as_ref()
@@ -399,6 +540,7 @@ impl eframe::App for App {
                         });
                     }
                 });
+            self.show_delete_confirmation(ctx);
             return;
         }
 
@@ -406,14 +548,26 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading("Photo Gallery");
                 ui.separator();
-                if ui.button("Add folder…").clicked() {
+                if ui.button("Choose folder…").clicked() {
                     self.choose_folder();
+                }
+                if ui.button("Scan whole computer").clicked() {
+                    self.scan_whole_computer();
+                }
+                if ui.button("Rescan").clicked() {
+                    self.rescan_current_scope();
                 }
                 if ui.button("Add images…").clicked() {
                     self.choose_images();
                 }
-                if ui.button("Rescan computer").clicked() {
-                    self.start_scan(Vec::new());
+                ui.separator();
+                if !self.scan_computer {
+                    let changed = ui
+                        .checkbox(&mut self.include_subfolders, "Include subfolders")
+                        .changed();
+                    if changed {
+                        self.rescan_current_scope();
+                    }
                 }
                 ui.separator();
                 if self.scan_running {
@@ -475,35 +629,63 @@ impl eframe::App for App {
             if paths.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
-                    ui.heading(if self.scan_running { "Searching for images…" } else { "No images found" });
-                    ui.label("Choose Add folder to scan another location, or wait for the computer scan to finish.");
+                    ui.heading(if self.scan_running {
+                        "Searching for images…"
+                    } else {
+                        "No images found"
+                    });
+                    ui.label("Choose a folder to scan, or run a whole-computer scan.");
                 });
                 return;
             }
             let tile_w = 156.0;
             let cols = ((ui.available_width() / tile_w).floor() as usize).max(1);
             let rows = (paths.len() + cols - 1) / cols;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 164.0, rows, |ui, row_range| {
-                for row in row_range {
-                    ui.horizontal(|ui| {
-                        for col in 0..cols {
-                            let index = row * cols + col;
-                            if let Some(path) = paths.get(index) {
-                                self.request_thumb(path);
-                                ui.vertical(|ui| {
-                                    let shown = if let Some(tex) = self.thumbs.get(path) {
-                                        ui.add(egui::Image::new((tex.id(), egui::vec2(140.0, 118.0))).sense(egui::Sense::click()))
-                                    } else { ui.add_sized([140.0, 118.0], egui::Spinner::new()) };
-                                    if shown.double_clicked() { self.open_image(path.clone()); }
-                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                    if ui.add_sized([140.0, 28.0], egui::Button::new(name).truncate()).clicked() { self.open_image(path.clone()); }
-                                });
-                            } else { ui.add_space(tile_w); }
-                        }
-                    });
-                }
-            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, 164.0, rows, |ui, row_range| {
+                    for row in row_range {
+                        ui.horizontal(|ui| {
+                            for col in 0..cols {
+                                let index = row * cols + col;
+                                if let Some(path) = paths.get(index) {
+                                    self.request_thumb(path);
+                                    ui.vertical(|ui| {
+                                        let shown = if let Some(tex) = self.thumbs.get(path) {
+                                            ui.add(
+                                                egui::Image::new((
+                                                    tex.id(),
+                                                    egui::vec2(140.0, 118.0),
+                                                ))
+                                                .sense(egui::Sense::click()),
+                                            )
+                                        } else {
+                                            ui.add_sized([140.0, 118.0], egui::Spinner::new())
+                                        };
+                                        if shown.double_clicked() {
+                                            self.open_image(path.clone());
+                                        }
+                                        let name =
+                                            path.file_name().unwrap_or_default().to_string_lossy();
+                                        if ui
+                                            .add_sized(
+                                                [140.0, 28.0],
+                                                egui::Button::new(name).truncate(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.open_image(path.clone());
+                                        }
+                                    });
+                                } else {
+                                    ui.add_space(tile_w);
+                                }
+                            }
+                        });
+                    }
+                });
         });
+        self.show_delete_confirmation(ctx);
         if self.scan_running {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
