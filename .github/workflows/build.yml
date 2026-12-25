@@ -2,6 +2,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 jobs:
@@ -21,3 +22,26 @@ jobs:
           name: photoviewer-${{ matrix.os }}
           path: target/release/photoviewer${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+      - name: Rename release binaries
+        run: |
+          mv release-assets/photoviewer-ubuntu-latest/photoviewer release-assets/photoviewer
+          mv release-assets/photoviewer-windows-latest/photoviewer.exe release-assets/photoviewer.exe
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-assets/photoviewer
+            release-assets/photoviewer.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

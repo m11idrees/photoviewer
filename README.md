@@ -15,6 +15,17 @@ A lightweight desktop photo gallery built with Rust and egui. It scans folders i
 
 The first scan can take a while for a large folder. It runs in the background and the gallery fills in as images are found. Photo Gallery only scans the folder you choose by default. Whole-computer scan is optional. No image paths or photos are uploaded anywhere.
 
+## Download and run on Linux
+
+Download the Linux x86-64 executable from the [latest release](https://github.com/m11idrees/photoviewer/releases/latest). No installer is needed. In a terminal, from the folder where it was downloaded, run:
+
+```sh
+chmod +x photoviewer
+./photoviewer
+```
+
+The latest release also includes the Windows executable, `photoviewer.exe`.
+
 ## Run
 
 With Rust installed:
@@ -27,7 +38,7 @@ On launch, Photo Gallery scans your Pictures folder, or your home folder if Pict
 
 ## Build for Linux and Windows
 
-GitHub Actions builds release executables for both Ubuntu and Windows on every push and pull request. Download the `photoviewer-ubuntu-latest` or `photoviewer-windows-latest` artifact from the workflow run.
+GitHub Actions builds Linux and Windows binaries on every push and pull request. Version tags (`v*`) publish both executables on the GitHub Releases page.
 
 Build locally on either operating system with:
 
